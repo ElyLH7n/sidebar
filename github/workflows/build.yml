@@ -1,0 +1,219 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tulis source
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'__EOF__'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          __EOF__
+          mkdir -p .
+          cat > build.gradle <<'__EOF__'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          __EOF__
+          mkdir -p app
+          cat > app/build.gradle <<'__EOF__'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'id.sidebar'
+            compileSdk 34
+            defaultConfig { applicationId 'id.sidebar'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          __EOF__
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'__EOF__'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="Sidebar Melayang">
+              <service android:name=".SidebarService" android:exported="true" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="floating sidebar"/>
+              </service>
+            </application>
+          </manifest>
+          __EOF__
+          mkdir -p app/src/main/java/id/sidebar
+          cat > app/src/main/java/id/sidebar/SidebarService.java <<'__EOF__'
+          package id.sidebar;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.PixelFormat;
+          import android.os.IBinder;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.List;
+
+          public class SidebarService extends Service {
+            private WindowManager wm;
+            private WindowManager.LayoutParams lp;
+            private LinearLayout root;
+            private SharedPreferences pref;
+            private boolean open;
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationManager nm = getSystemService(NotificationManager.class);
+              nm.createNotificationChannel(new NotificationChannel("s", "Sidebar", NotificationManager.IMPORTANCE_MIN));
+              startForeground(1, new Notification.Builder(this, "s")
+                  .setSmallIcon(android.R.drawable.ic_menu_more).setContentTitle("Sidebar aktif").build());
+              wm = getSystemService(WindowManager.class);
+              pref = getSharedPreferences("s", 0);
+              lp = new WindowManager.LayoutParams(-2, -2,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+              lp.gravity = Gravity.TOP | Gravity.LEFT;
+              lp.x = pref.getInt("x", 0);
+              lp.y = pref.getInt("y", 300);
+              root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              render();
+              wm.addView(root, lp);
+            }
+
+            private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+            private TextView label(String s) {
+              TextView t = new TextView(this);
+              t.setText(s);
+              t.setTextColor(0xffffffff);
+              t.setTextSize(16);
+              t.setGravity(Gravity.CENTER);
+              t.setPadding(dp(8), dp(8), dp(8), dp(8));
+              return t;
+            }
+
+            private void render() {
+              root.removeAllViews();
+              root.setBackgroundColor(0xdd202124);
+              TextView head = label(open ? "≡  tutup" : "≡");
+              head.setOnTouchListener(new Drag(false));
+              root.addView(head);
+              if (!open) return;
+
+              LinearLayout list = new LinearLayout(this);
+              list.setOrientation(LinearLayout.VERTICAL);
+              Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              List<ResolveInfo> apps = getPackageManager().queryIntentActivities(q, 0);
+              apps.sort(new ResolveInfo.DisplayNameComparator(getPackageManager()));
+              for (ResolveInfo r : apps) {
+                TextView t = label(r.loadLabel(getPackageManager()).toString());
+                t.setGravity(Gravity.CENTER_VERTICAL);
+                android.graphics.drawable.Drawable d = r.loadIcon(getPackageManager());
+                d.setBounds(0, 0, dp(36), dp(36));
+                t.setCompoundDrawables(d, null, null, null);
+                t.setCompoundDrawablePadding(dp(8));
+                t.setOnClickListener(v -> launch(r.activityInfo.packageName + "/" + r.activityInfo.name));
+                list.addView(t);
+              }
+              ScrollView sv = new ScrollView(this);
+              sv.addView(list);
+              root.addView(sv, new LinearLayout.LayoutParams(
+                  pref.getInt("w", dp(200)), pref.getInt("h", dp(320))));
+              TextView grip = label("◢");
+              grip.setGravity(Gravity.RIGHT);
+              grip.setOnTouchListener(new Drag(true));
+              root.addView(grip, new LinearLayout.LayoutParams(-1, -2));
+            }
+
+            private void launch(String component) {
+              // windowingMode 5 = freeform (jendela melayang)
+              String cmd = "am start --windowingMode 5 -n '" + component + "'";
+              try { new ProcessBuilder("su", "-c", cmd).start(); }
+              catch (Exception e) { Toast.makeText(this, "Akses root gagal", Toast.LENGTH_SHORT).show(); }
+              open = false;
+              render();
+            }
+
+            private class Drag implements View.OnTouchListener {
+              final boolean resize;
+              float sx, sy; int a, b; boolean moved;
+              Drag(boolean resize) { this.resize = resize; }
+              @Override public boolean onTouch(View v, MotionEvent e) {
+                int dx = (int) (e.getRawX() - sx), dy = (int) (e.getRawY() - sy);
+                View sv = resize ? root.getChildAt(1) : null;
+                switch (e.getAction()) {
+                  case MotionEvent.ACTION_DOWN:
+                    sx = e.getRawX(); sy = e.getRawY(); moved = false;
+                    a = resize ? sv.getWidth() : lp.x;
+                    b = resize ? sv.getHeight() : lp.y;
+                    return true;
+                  case MotionEvent.ACTION_MOVE:
+                    if (Math.abs(dx) + Math.abs(dy) > dp(6)) moved = true;
+                    if (!moved) return true;
+                    if (resize) {
+                      ViewGroup.LayoutParams p = sv.getLayoutParams();
+                      p.width = Math.max(dp(140), a + dx);
+                      p.height = Math.max(dp(160), b + dy);
+                      sv.setLayoutParams(p);
+                      pref.edit().putInt("w", p.width).putInt("h", p.height).apply();
+                    } else {
+                      lp.x = a + dx; lp.y = b + dy;
+                      wm.updateViewLayout(root, lp);
+                      pref.edit().putInt("x", lp.x).putInt("y", lp.y).apply();
+                    }
+                    return true;
+                  case MotionEvent.ACTION_UP:
+                    if (!resize && !moved) { open = !open; render(); }
+                    return true;
+                }
+                return false;
+              }
+            }
+
+            @Override public void onDestroy() { wm.removeView(root); super.onDestroy(); }
+          }
+          __EOF__
+          mkdir -p module
+          cat > module/module.prop <<'__EOF__'
+          id=sidebar_melayang
+          name=Sidebar Melayang
+          version=1.0
+          versionCode=1
+          author=Anda
+          description=Sidebar aplikasi melayang, bisa di-resize, membuka app dalam freeform
+          __EOF__
+          mkdir -p module
+          cat > module/service.sh <<'__EOF__'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
+          sleep 10
+          settings put global enable_freeform_support 1
+          settings put global force_resizable_activities 1
+          if ! pm path id.sidebar >/dev/null 2>&1; then
+            cp "$MODDIR/sidebar.apk" /data/local/tmp/sidebar.apk
+            pm install /data/local/tmp/sidebar.apk
+            rm /data/local/tmp/sidebar.apk
+          fi
+          appops set id.sidebar SYSTEM_ALERT_WINDOW allow
+          am start-foreground-service -n id.sidebar/.SidebarService
+          __EOF__
+          mkdir -p module
+          cat > module/uninstall.sh <<'__EOF__'
+          #!/system/bin/sh
+          pm uninstall id.sidebar
+          settings delete global enable_freeform_support
+          settings delete global force_resizable_activities
+          __EOF__
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - run: gradle assembleDebug
+      - run: cp app/build/outputs/apk/debug/app-debug.apk module/sidebar.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: SidebarMelayang-module, path: module/ }
